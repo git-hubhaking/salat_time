@@ -1,12 +1,14 @@
 import 'dart:async';
-import 'dart:ui';
 
 import 'package:adhan/adhan.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:intl/intl.dart';
+import 'package:flutter/services.dart';
+import 'package:intl/intl.dart' hide TextDirection;
 
 import '../services/notification_service.dart';
 import '../services/prayer_service.dart';
+import '../services/settings_service.dart';
+import '../services/strings.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -16,15 +18,9 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  static const gold = Color(0xFFFFD27A);
-
-  late Coordinates _coords;
-  List<PrayerItem> _today = [];
-  PrayerItem? _next;
-  Duration _left = Duration.zero;
-  final Set<String> _muted = {}; // prayers with alerts turned off
+  static const Color gold = Color(0xFFFFD27A);
+  Coordinates? _coords;
   Timer? _timer;
-  bool _loading = true;
 
   @override
   void initState() {
@@ -33,54 +29,82 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _load() async {
-    _coords = await PrayerService.getCoordinates();
-    _today = PrayerService.forDate(_coords, DateTime.now());
-    _computeNext();
-    await NotificationService.scheduleWeek(_coords, _muted);
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
-    if (mounted) setState(() => _loading = false);
+    await SettingsService.load();
+    final c = await PrayerService.getCoordinates();
+    if (!mounted) return;
+    setState(() => _coords = c);
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
+    await _reschedule();
   }
 
-  void _computeNext() {
-    final now = DateTime.now();
-    final upcoming = _today.where((p) => p.time.isAfter(now));
-    _next = upcoming.isNotEmpty
-        ? upcoming.first
-        : PrayerService.forDate(
-            _coords,
-            now.add(const Duration(days: 1)),
-          ).first;
-    _left = _next!.time.difference(now);
-  }
-
-  void _tick() {
-    if (_next == null) return;
-    final diff = _next!.time.difference(DateTime.now());
-    if (diff.isNegative) {
-      _today = PrayerService.forDate(_coords, DateTime.now());
-      _computeNext();
-    } else {
-      _left = diff;
+  Future<void> _reschedule() async {
+    try {
+      await NotificationService.scheduleWeek(_coords!);
+    } catch (e) {
+      debugPrint('Scheduling failed: $e');
     }
-    if (mounted) setState(() {});
   }
 
-  Future<void> _toggle(String name) async {
-    setState(
-      () => _muted.contains(name) ? _muted.remove(name) : _muted.add(name),
-    );
-    await NotificationService.scheduleWeek(_coords, _muted);
+  Future<void> _apply(VoidCallback change) async {
+    setState(change);
+    await SettingsService.save();
+    await _reschedule();
   }
 
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
+  void _say(String text) =>
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
 
-  String _fmt(Duration d) {
+  String _time(DateTime d) => L.digits(DateFormat.jm(L.lang.value).format(d));
+
+  String _left(Duration d) {
     String two(int n) => n.toString().padLeft(2, '0');
-    return '${two(d.inHours)}:${two(d.inMinutes % 60)}:${two(d.inSeconds % 60)}';
+    return L.digits(
+      '${two(d.inHours)}:${two(d.inMinutes % 60)}:${two(d.inSeconds % 60)}',
+    );
+  }
+
+  String _soundName(String key) => switch (key) {
+    '' => L.t('default'),
+    'azan' => L.t('azan'),
+    'azan2' => '${L.t('azan')} ${L.digits('2')}',
+    _ => SettingsService.customName ?? '',
+  };
+
+  Future<void> _pickJamaat(PrayerItem p) async {
+    final current = SettingsService.jamaatTime(p.name, p.time);
+    final t = await showTimePicker(
+      context: context,
+      helpText: L.t('pickHelp', L.t(p.name)),
+      confirmText: L.t('ok'),
+      cancelText: L.t('cancel'),
+      initialTime: TimeOfDay.fromDateTime(current ?? p.time),
+    );
+    if (t == null || !mounted) return;
+    final minutes = t.hour * 60 + t.minute;
+    final diff = minutes - (p.time.hour * 60 + p.time.minute);
+    if (diff < 0) {
+      _say(L.t('early', L.t(p.name)));
+      return;
+    }
+    await _apply(
+      () =>
+          SettingsService.jamaat[p.name] = p.name == 'Maghrib' ? diff : minutes,
+    );
+  }
+
+  Future<void> _pickSound() async {
+    try {
+      final file = await const MethodChannel('salat_time/sound')
+          .invokeMapMethod<String, String>('pick');
+      if (file == null || !mounted) return;
+      await _apply(() {
+        SettingsService.customUri = file['uri'];
+        SettingsService.customName = file['name'];
+        SettingsService.sound = 'custom';
+      });
+    } on PlatformException catch (_) {
+      if (mounted) _say(L.t('fileError'));
+    }
   }
 
   @override
@@ -89,32 +113,15 @@ class _HomeScreenState extends State<HomeScreen> {
       body: Stack(
         fit: StackFit.expand,
         children: [
-          // Background image (falls back to gradient if missing)
           Image.asset(
             'assets/images/mosque_bg.jpg',
             fit: BoxFit.cover,
-            errorBuilder: (_, _, _) => Container(
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [Color(0xFF0B3D2E), Color(0xFF06191A)],
-                ),
-              ),
-            ),
+            errorBuilder: (_, _, _) =>
+                const ColoredBox(color: Color(0xFF0B3D2E)),
           ),
-          // Dark overlay so text is readable
-          Container(
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [Color(0x66000000), Color(0xE6000000)],
-              ),
-            ),
-          ),
+          const ColoredBox(color: Color(0x99000000)),
           SafeArea(
-            child: _loading
+            child: _coords == null
                 ? const Center(child: CircularProgressIndicator(color: gold))
                 : _content(),
           ),
@@ -124,160 +131,199 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _content() {
+    final now = DateTime.now();
+    final today = PrayerService.forDate(_coords!, now);
+    final tomorrow = PrayerService.forDate(
+      _coords!,
+      DateTime(now.year, now.month, now.day + 1, 12),
+    );
+
+    // (text key, prayer, time)
+    final events =
+        <(String, String, DateTime)>[
+            for (final p in [...today, ...tomorrow]) ...[
+              ('nextWaqt', p.name, p.time),
+              if (SettingsService.jamaatTime(p.name, p.time) case final j?)
+                ('nextJamaat', p.name, j),
+            ],
+          ].where((e) => e.$3.isAfter(now)).toList()
+          ..sort((a, b) => a.$3.compareTo(b.$3));
+    final next = events.first;
+
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
-        // Header
         Row(
           children: [
             const Icon(Icons.mosque, color: gold, size: 30),
             const SizedBox(width: 10),
-            const Expanded(
+            Expanded(
               child: Text(
-                'Salat Alert',
-                style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+                L.t('app'),
+                style: const TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
             ),
-            IconButton(
-              tooltip: 'Test alert',
-              icon: const Icon(Icons.notifications_active, color: gold),
-              onPressed: () async {
-                await NotificationService.scheduleTest();
+            PopupMenuButton<String>(
+              icon: const Icon(Icons.language, color: gold),
+              onSelected: (code) async {
+                await L.set(code);
                 if (!mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('Test alert in 5 seconds...')),
-                );
+                setState(() {});
+                await _reschedule(); // notifications use the new language
               },
+              itemBuilder: (_) => const [
+                PopupMenuItem(value: 'bn', child: Text('বাংলা')),
+                PopupMenuItem(value: 'en', child: Text('English')),
+                PopupMenuItem(value: 'ar', child: Text('العربية')),
+              ],
             ),
           ],
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 12),
         const Center(
           child: Text(
             'بِسْمِ ٱللَّٰهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ',
+            textDirection: TextDirection.rtl,
             style: TextStyle(fontSize: 24, color: gold),
           ),
         ),
-        const SizedBox(height: 6),
         Center(
           child: Text(
-            DateFormat('EEEE, d MMMM y').format(DateTime.now()),
-            style: const TextStyle(color: Colors.white70),
+            L.digits(DateFormat('EEEE, d MMMM y', L.lang.value).format(now)),
           ),
         ),
-        const SizedBox(height: 24),
-
-        // Next prayer card
-        _glass(
-          child: Column(
+        const SizedBox(height: 16),
+        _card(
+          Column(
             children: [
-              const Text(
-                'NEXT PRAYER',
-                style: TextStyle(letterSpacing: 2, color: Colors.white70),
-              ),
-              const SizedBox(height: 8),
               Text(
-                _next!.arabic,
-                style: const TextStyle(fontSize: 34, color: gold),
+                L.t(next.$1, L.t(next.$2)),
+                style: const TextStyle(fontSize: 20),
               ),
               Text(
-                _next!.name,
-                style: const TextStyle(
-                  fontSize: 24,
-                  fontWeight: FontWeight.w600,
+                _left(next.$3.difference(now)),
+                textDirection: TextDirection.ltr,
+                style: const TextStyle(fontSize: 44, color: gold),
+              ),
+              Text('${L.t('at')} ${_time(next.$3)}'),
+            ],
+          ),
+        ),
+        _card(
+          Row(
+            children: [
+              const Icon(Icons.music_note, color: gold),
+              const SizedBox(width: 10),
+              Expanded(
+                child: DropdownButton<String>(
+                  isExpanded: true,
+                  underline: const SizedBox(),
+                  value:
+                      SettingsService.sounds.containsKey(SettingsService.sound)
+                      ? SettingsService.sound
+                      : '',
+                  items: [
+                    for (final key in SettingsService.sounds.keys)
+                      DropdownMenuItem(
+                        value: key,
+                        child: Text(
+                          _soundName(key),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                  ],
+                  onChanged: (v) => _apply(() => SettingsService.sound = v!),
                 ),
               ),
-              const SizedBox(height: 10),
-              Text(
-                _fmt(_left),
-                style: const TextStyle(
-                  fontSize: 44,
-                  fontWeight: FontWeight.w300,
-                  fontFeatures: [FontFeature.tabularFigures()],
-                ),
-              ),
-              Text(
-                'at ${DateFormat.jm().format(_next!.time)}',
-                style: const TextStyle(color: Colors.white70),
+              TextButton(
+                onPressed: () async {
+                  await NotificationService.scheduleTest();
+                  if (mounted) _say(L.t('testSoon'));
+                },
+                child: Text(L.t('test')),
               ),
             ],
           ),
         ),
-        const SizedBox(height: 20),
-
-        // Prayer list
-        ..._today.map(_prayerTile),
+        TextButton.icon(
+          onPressed: _pickSound,
+          icon: const Icon(Icons.folder_open),
+          label: Text(L.t('choose')),
+        ),
+        for (final p in today) _tile(p),
       ],
     );
   }
 
-  Widget _prayerTile(PrayerItem p) {
-    final isNext = _next?.name == p.name && _next!.time.day == p.time.day;
-    final muted = _muted.contains(p.name);
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: _glass(
-        highlight: isNext,
-        child: Row(
-          children: [
-            Icon(p.icon, color: isNext ? gold : Colors.white70, size: 28),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    p.name,
-                    style: const TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w600,
-                    ),
+  Widget _tile(PrayerItem p) {
+    final j = SettingsService.jamaatTime(p.name, p.time);
+    final muted = SettingsService.muted.contains(p.name);
+    return _card(
+      Column(
+        children: [
+          Row(
+            children: [
+              Icon(p.icon, color: gold),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(L.t(p.name), style: const TextStyle(fontSize: 18)),
+              ),
+              Text(_time(p.time), style: const TextStyle(fontSize: 18)),
+              IconButton(
+                icon: Icon(
+                  muted ? Icons.notifications_off : Icons.notifications_active,
+                  color: muted ? Colors.white38 : gold,
+                ),
+                onPressed: () => _apply(
+                  () => muted
+                      ? SettingsService.muted.remove(p.name)
+                      : SettingsService.muted.add(p.name),
+                ),
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: TextButton.icon(
+                  icon: const Icon(Icons.schedule, size: 18),
+                  label: Text(
+                    j == null
+                        ? L.t('setJamaat')
+                        : '${L.t('jamaat')} ${_time(j)}',
                   ),
-                  Text(p.arabic, style: const TextStyle(color: Colors.white54)),
-                ],
+                  onPressed: () => _pickJamaat(p),
+                ),
               ),
-            ),
-            Text(
-              DateFormat.jm().format(p.time),
-              style: TextStyle(
-                fontSize: 18,
-                color: isNext ? gold : Colors.white,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            IconButton(
-              icon: Icon(
-                muted ? Icons.notifications_off : Icons.notifications_active,
-                color: muted ? Colors.white38 : gold,
-              ),
-              onPressed: () => _toggle(p.name),
-            ),
-          ],
-        ),
+              if (j != null)
+                IconButton(
+                  icon: const Icon(Icons.close, size: 18),
+                  onPressed: () =>
+                      _apply(() => SettingsService.jamaat.remove(p.name)),
+                ),
+            ],
+          ),
+        ],
       ),
     );
   }
 
-  // Frosted-glass card
-  Widget _glass({required Widget child, bool highlight = false}) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(24),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-        child: Container(
-          width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-          decoration: BoxDecoration(
-            color: const Color(0x26FFFFFF),
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(
-              color: highlight ? gold : const Color(0x33FFFFFF),
-              width: highlight ? 1.5 : 1,
-            ),
-          ),
-          child: child,
-        ),
-      ),
-    );
+  Widget _card(Widget child) => Container(
+    margin: const EdgeInsets.only(bottom: 12),
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+    decoration: BoxDecoration(
+      color: const Color(0x2EFFFFFF),
+      borderRadius: BorderRadius.circular(20),
+    ),
+    child: child,
+  );
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
   }
 }
